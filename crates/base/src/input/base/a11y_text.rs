@@ -242,7 +242,10 @@ impl A11yTextRuns {
     }
 
     pub(crate) fn push(&self, builder: &mut gpui::A11ySubtreeBuilder) {
+        #[cfg(feature = "gpui-pre")]
         builder.cached_leaves(&self.runs, |builder| self.push_runs(builder));
+        #[cfg(feature = "gpui-fast")]
+        self.push_runs(builder);
         if let Some((anchor, focus)) = self.selection {
             let id = |index: usize| builder.synthetic_node_id(("text-run", index));
             let selection = accesskit::TextSelection {

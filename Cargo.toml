@@ -122,6 +122,10 @@ errno = { version = "0.3.14", default-features = false }
 features = ["Wdk", "Wdk_System", "Wdk_System_SystemServices"]
 version = "0.62"
 
+# The default editor uses the cached accessibility leaves API.
+[patch.crates-io]
+gpui-pre = { git = "https://github.com/studio-vaai/zed", rev = "61cb1c7a13aabf73e43d76c1a5d4d9ccc67169b7" }
+
 [workspace.lints.clippy]
 almost_complete_range = "allow"
 arc_with_non_send_sync = "allow"
