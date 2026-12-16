@@ -1,3 +1,4 @@
+// Modified for studio vaai. Retain accessible multiline text by document revision.
 //! A text input field that allows the user to enter text.
 //!
 //! Based on the `Input` example from the `gpui` crate.
@@ -458,6 +459,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) replaying_history: bool,
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
+    pub(super) accessible_document: Option<(u64, super::a11y_text::A11yTextRuns)>,
     /// The document and decorations revisions, and whether masked, that soft wrap's font
     /// spans were last worked out from. See `sync_font_spans`.
     pub(super) font_spans_key: Option<(u64, u64, bool)>,
@@ -1044,6 +1046,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaying_history: false,
             validated_token_edit: false,
             document_revision: 0,
+            accessible_document: None,
             font_spans_key: None,
             token_presentation: Default::default(),
             token_bounds: Default::default(),
@@ -1713,6 +1716,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn default_value(mut self, value: impl Into<SharedString>) -> Self {
         let text: SharedString = value.into();
         self.text = Rope::from(self.normalize_input(&text).as_ref());
+        self.accessible_document = None;
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
             diagnostics.reset(&self.text)
         }

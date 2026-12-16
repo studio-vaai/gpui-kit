@@ -1,3 +1,4 @@
+// Modified for studio vaai. Reuse multiline text while keeping the selection live.
 //! An input's or a text view's text as AccessKit text runs.
 //!
 //! AccessKit gives an assistive client a field's text, caret and selection only when the
@@ -16,6 +17,7 @@
 use super::{InputBaseState, kind::InputModeKind};
 use crate::input::{Rope, RopeExt as _};
 use gpui::{Bounds, Pixels, Window, accesskit};
+use std::rc::Rc;
 use sum_tree::Bias;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -43,12 +45,18 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// `full_text` shares the copy made for the accessible value. Large bounded
     /// fields copy only their excerpt and leave the full value absent.
     pub(super) fn accessibility_text_runs(
-        &self,
+        &mut self,
         full_text: Option<&str>,
         window: &Window,
     ) -> Option<A11yTextRuns> {
-        let accessibility = self.accessibility.as_ref()?;
-        if !window.is_a11y_active() || !accessibility.value_exposed() || self.masked {
+        if !window.is_a11y_active()
+            || self.masked
+            || !self
+                .accessibility
+                .as_ref()
+                .is_some_and(|a| a.value_exposed())
+        {
+            self.accessible_document = None;
             return None;
         }
         let range = self.selected_range();
@@ -59,17 +67,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         let scale = window.scale_factor();
         let Some(text) = full_text else {
+            self.accessible_document = None;
             let limit = self.accessibility_text_limit()?;
             return capture_excerpt(&self.text, selection, limit, scale);
         };
+        // Multiline runs have no geometry. Scroll, layout, scale and selection
+        // cannot change the leaves. Edits (including history replay) advance
+        // the document revision. Never reuse caret-relative excerpts.
+        if self.is_multi_line() {
+            if let Some((revision, runs)) = &self.accessible_document
+                && *revision == self.document_revision
+            {
+                return Some(runs.clone().with_selection(Some(selection)));
+            }
+            self.accessible_document = None;
+            let runs = A11yTextRuns::capture(text, Some(selection), scale, |_| None)?;
+            self.accessible_document = Some((self.document_revision, runs.clone()));
+            return Some(runs);
+        }
         // The previous frame's layout describes this text only while its one line has
         // exactly this text's length.
-        let has_layout = !self.is_multi_line()
-            && self.last_layout.as_ref().is_some_and(|layout| {
-                layout.lines.len() == 1
-                    && layout.visible_line_byte_offsets.first() == Some(&0)
-                    && layout.lines[0].len() == text.len()
-            });
+        let has_layout = self.last_layout.as_ref().is_some_and(|layout| {
+            layout.lines.len() == 1
+                && layout.visible_line_byte_offsets.first() == Some(&0)
+                && layout.lines[0].len() == text.len()
+        });
         A11yTextRuns::capture(text, Some(selection), scale, |bytes| {
             has_layout.then(|| self.range_to_bounds(&bytes)).flatten()
         })
@@ -105,13 +127,15 @@ struct Run {
     bounds: Option<accesskit::Rect>,
     /// The index of this run's first character in the whole text.
     start: usize,
+    byte_start: usize,
     /// Whether the next run continues this run's line (a line longer than one run).
     continues: bool,
 }
 
 /// The field's text runs and its selection, as character positions in those runs.
+#[derive(Clone)]
 pub(crate) struct A11yTextRuns {
-    runs: Vec<Run>,
+    runs: Rc<Vec<Run>>,
     /// The (anchor, focus) character indices, or None where nothing is selected and there
     /// is no caret, as in read-only text.
     selection: Option<(usize, usize)>,
@@ -148,6 +172,9 @@ impl A11yTextRuns {
             for (index, chunk) in line.chunks(RUN_CHARACTERS).enumerate() {
                 let mut run = Run::new(chunk, has_geometry, scale);
                 run.start = *start;
+                run.byte_start = runs
+                    .last()
+                    .map_or(0, |prev| prev.byte_start + prev.text.len());
                 run.continues = index + 1 < count;
                 *start += chunk.len();
                 runs.push(run);
@@ -180,14 +207,26 @@ impl A11yTextRuns {
             // last character, and a caret needs a run to sit in.
             let mut run = Run::new(&[], false, scale);
             run.start = start;
+            run.byte_start = text.len();
             runs.push(run);
         }
-        Some(Self {
-            runs,
-            selection: selection.map(|(anchor, focus)| {
-                (character_index(text, anchor), character_index(text, focus))
-            }),
-        })
+        Some(
+            Self {
+                runs: Rc::new(runs),
+                selection: None,
+            }
+            .with_selection(selection),
+        )
+    }
+
+    fn with_selection(mut self, selection: Option<(usize, usize)>) -> Self {
+        self.selection = selection.map(|(anchor, focus)| {
+            (
+                character_index(&self.runs, anchor),
+                character_index(&self.runs, focus),
+            )
+        });
+        self
     }
 
     /// The whole text, as the runs hold it.
@@ -203,15 +242,21 @@ impl A11yTextRuns {
     }
 
     pub(crate) fn push(&self, builder: &mut gpui::A11ySubtreeBuilder) {
+        builder.cached_leaves(&self.runs, |builder| self.push_runs(builder));
+        if let Some((anchor, focus)) = self.selection {
+            let id = |index: usize| builder.synthetic_node_id(("text-run", index));
+            let selection = accesskit::TextSelection {
+                anchor: position(&self.runs, anchor, id),
+                focus: position(&self.runs, focus, id),
+            };
+            builder.parent_node().set_text_selection(selection);
+        }
+    }
+
+    fn push_runs(&self, builder: &mut gpui::A11ySubtreeBuilder) {
         let ids: Vec<_> = (0..self.runs.len())
             .map(|index| builder.synthetic_node_id(("text-run", index)))
             .collect();
-        let selection = self
-            .selection
-            .map(|(anchor, focus)| accesskit::TextSelection {
-                anchor: position(&self.runs, &ids, anchor),
-                focus: position(&self.runs, &ids, focus),
-            });
         let mut previous_continues = false;
         for (index, run) in self.runs.iter().enumerate() {
             let id = ids[index];
@@ -234,9 +279,6 @@ impl A11yTextRuns {
                 node.set_bounds(bounds);
             }
             builder.push_child(id, node);
-        }
-        if let Some(selection) = selection {
-            builder.parent_node().set_text_selection(selection);
         }
     }
 }
@@ -272,6 +314,7 @@ impl Run {
             geometry,
             bounds: run_bounds,
             start: 0,
+            byte_start: 0,
             continues: false,
         }
     }
@@ -291,26 +334,35 @@ fn is_line_break(grapheme: &str) -> bool {
 }
 
 /// The grapheme index at byte `offset`, counting a grapheme the offset falls inside as before it.
-fn character_index(text: &str, offset: usize) -> usize {
-    text.grapheme_indices(true)
-        .take_while(|(start, _)| *start < offset)
-        .count()
+fn character_index(runs: &[Run], offset: usize) -> usize {
+    // At most one run (255 graphemes) to scan, even at the end of a file.
+    let run = &runs[runs.partition_point(|run| run.byte_start <= offset) - 1];
+    let mut byte = run.byte_start;
+    for (index, length) in run.character_lengths.iter().enumerate() {
+        if byte >= offset {
+            return run.start + index;
+        }
+        byte += usize::from(*length);
+    }
+    run.start + run.len()
 }
 
 /// The position of the `index`-th character of the whole text, in its run. An index at the
 /// end of a run that does not end in a line break sits at that run's end, never at the start
 /// of the next run; after a line break it sits at the start of the next line.
-fn position(runs: &[Run], ids: &[accesskit::NodeId], index: usize) -> accesskit::TextPosition {
-    let last = runs.len() - 1;
+fn position(
+    runs: &[Run],
+    index: usize,
+    id: impl Fn(usize) -> accesskit::NodeId,
+) -> accesskit::TextPosition {
     let run = runs
-        .iter()
-        .position(|run| {
+        .partition_point(|run| {
             let end = run.start + run.len();
-            index < end || (index == end && !run.ends_line())
+            index > end || (index == end && run.ends_line())
         })
-        .unwrap_or(last);
+        .min(runs.len() - 1);
     accesskit::TextPosition {
-        node: ids[run],
+        node: id(run),
         character_index: index.saturating_sub(runs[run].start).min(runs[run].len()),
     }
 }
@@ -351,8 +403,7 @@ mod tests {
     }
 
     fn at(runs: &A11yTextRuns, index: usize) -> (usize, usize) {
-        let ids: Vec<_> = (0..runs.runs.len() as u64).map(accesskit::NodeId).collect();
-        let p = position(&runs.runs, &ids, index);
+        let p = position(&runs.runs, index, |i| accesskit::NodeId(i as u64));
         (p.node.0 as usize, p.character_index)
     }
 
